@@ -7,6 +7,8 @@ const pages = [
   "Image Optimization",
   "Reports & Analytics",
   "History & Backups",
+  "Scan Results",
+  "Backup & Recovery",
 ];
 const icons = [
   "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
@@ -17,6 +19,7 @@ const icons = [
   "M3 3v18h18 M7 16v-4 M12 16V8 M17 16V5",
   "M3 11a9 9 0 1 1 2 7 M3 4v7h7 M12 7v6l4 2",
 ];
+icons.push(icons[5], icons[6]);
 const desc = [
   "Your storefront performance at a glance.",
   "Discover storefront pages and measure each device independently.",
@@ -25,6 +28,8 @@ const desc = [
   "Preview image changes and compare the savings.",
   "Compare repeated measurements of the same page and device.",
   "Review changes and restore an earlier asset version.",
+  "Inspect completed measurements for each scan.",
+  "Inspect saved theme changes and recover a duplicate.",
 ];
 const $ = (s) => document.querySelector(s);
 const esc = (v) =>
@@ -40,9 +45,17 @@ const icon = (i) =>
   icons[i] +
   '"/></svg>';
 const slug = (i) =>
-  ["overview", "scanner", "issues", "optimize", "images", "reports", "history"][
-    i
-  ];
+  [
+    "overview",
+    "scanner",
+    "issues",
+    "optimize",
+    "images",
+    "reports",
+    "history",
+    "results",
+    "recovery",
+  ][i];
 const page = () =>
   Math.max(
     0,
@@ -330,6 +343,62 @@ function scanSchedule() {
         : ""),
   );
 }
+function coverageSummary() {
+  const scan = state.scans[0];
+  if (!scan) return "";
+  const skipped = state.skips.reduce((n, s) => n + s.pages, 0);
+  const devices = ["Mobile", "Desktop"].map((d) => {
+    const rows = state.tasks.filter((t) => t.device === d);
+    const count = (status) => rows.filter((t) => t.status === status).length;
+    return [
+      d,
+      scan.tracked ? rows.length + skipped : rows.length + "+",
+      count("complete"),
+      scan.tracked ? skipped : "Unknown",
+      count("failed"),
+      rows.length - count("complete") - count("failed"),
+    ];
+  });
+  const failures = state.tasks.filter((t) => t.status === "failed");
+  const canRetry = ["failed", "partial"].includes(scan.status);
+  return panel(
+    "Coverage by device · scan #" + scan.id,
+    table(
+      [
+        "Device",
+        "Discovered",
+        "Tested successfully",
+        "Skipped",
+        "Failed",
+        "Pending",
+      ],
+      devices,
+    ) +
+      (state.skips.length
+        ? "<p>" +
+          state.skips.map((s) => esc(s.reason) + " · " + s.pages).join(" / ") +
+          "</p>"
+        : "") +
+      (!scan.tracked
+        ? "<p>Skipped pages were not recorded for this scan.</p>"
+        : "") +
+      (scan.error ? "<p>" + esc(scan.error) + "</p>" : "") +
+      (failures.length
+        ? table(
+            ["Failed page", "Device", "Reason", ""],
+            failures.map((t) => [
+              esc(short(t.url)),
+              esc(t.device),
+              esc(t.error || "No reason recorded"),
+              canRetry
+                ? btn("Retry this check", "retry-page", "", t.id)
+                : "Queued scan active",
+            ]),
+          )
+        : ""),
+    canRetry && failures.length ? btn("Retry failed checks", "retry") : "",
+  );
+}
 function scannerView() {
   const s = state.scans[0];
   return (
@@ -353,8 +422,16 @@ function scannerView() {
             '%"></i></span>' +
             (s.error ? '<p class="error">' + esc(s.error) + "</p>" : "")
         : empty("Start a scan to discover your storefront."),
-      s?.failed || s?.status === "failed" ? btn("Retry failed", "retry") : "",
     ) +
+    panel(
+      "Storefront scope",
+      '<div class="actions"><label>URL path prefix <input id="scan-prefix" value="' +
+        esc(state.scope) +
+        '"></label>' +
+        btn("Save scope", "scope") +
+        "</div><small>Applies to new scans. Use / for all discoverable storefront pages.</small>",
+    ) +
+    coverageSummary() +
     scanSchedule() +
     panel(
       "Page queue",
@@ -385,18 +462,28 @@ function scannerView() {
 }
 function filteredIssues() {
   const needle = issueQuery.trim().toLowerCase();
-  const matches = state.findings.filter(
+  const matches = state.recommendations.filter(
     (f) =>
       (group === "All categories" || f.group === group) &&
-      [f.title, f.resource, f.page, f.device, f.level].some((value) =>
+      [f.title, f.resource, ...f.pages, ...f.devices, f.level].some((value) =>
         value.toLowerCase().includes(needle),
       ),
   );
+  const rows = matches.map((f) => [
+    esc(f.title),
+    esc(short(f.resource)),
+    f.pages.length,
+    esc(f.devices.join(", ")),
+    pill(f.level),
+    btn("Inspect", "decision", "", state.recommendations.indexOf(f)),
+  ]);
   return (
     '<p class="result-count" role="status">' +
     matches.length +
     " matching findings</p>" +
-    issueTable(matches)
+    (rows.length
+      ? table(["Finding", "Resource", "Pages", "Devices", "Priority", ""], rows)
+      : empty("No matching findings."))
   );
 }
 function issues() {
@@ -420,78 +507,93 @@ function issues() {
   );
 }
 function optimize() {
-  const demo = state.shop === "demo";
   return (
+    workspaces() +
     panel(
-      "Available actions",
-      '<div class="row"><div><h3>Optimize an image</h3><p>Compare dimensions, quality and bytes before applying.</p></div>' +
-        btn("Choose image", "images") +
-        "</div>" +
-        (demo
-          ? [
-              ["theme.css", "Minify fixture stylesheet"],
-              ["catalog.js", "Minify fixture JavaScript"],
-              ["lazy.flag", "Lazy-load offscreen fixture images"],
-            ]
-              .map(
-                ([id, name]) =>
-                  '<div class="row"><div><h3>' +
-                  name +
-                  "</h3><p>Validates desktop and mobile rendering and variant selection.</p></div>" +
-                  btn("Validate & apply", "auto", "", id) +
-                  "</div>",
-              )
-              .join("")
-          : '<div class="row"><div><h3>Theme and integration changes</h3><p>Inspect findings and use the theme editor to preview merchant-owned changes.</p></div>' +
-            btn("Review findings", "issues") +
-            "</div>"),
-    ) + panel("Approval policy", table(["Change", "Required approval"], policy))
+      "Available transformations",
+      table(
+        ["Theme asset", "Reviewed change"],
+        [
+          [
+            "CSS",
+            "Remove formatting whitespace while preserving selectors, declarations and comments.",
+          ],
+          [
+            "JavaScript",
+            "Reprint parsed source while retaining names, comments and execution order.",
+          ],
+          [
+            "Liquid layouts",
+            "Remove adjacent identical static preconnect or DNS-prefetch hints in the document head.",
+          ],
+        ],
+      ),
+    ) +
+    panel("Approval policy", table(["Change", "Required approval"], policy))
   );
 }
 function images() {
-  return panel(
-    "Image library",
-    state.assets.length
-      ? '<div class="gallery">' +
-          state.assets
-            .map(
-              (a) =>
-                '<article class="asset"><img loading="lazy" src="' +
-                safeImage(a.url) +
-                '" alt="' +
-                esc(a.name) +
-                '"><div><h3>' +
-                esc(a.name) +
-                "</h3>" +
-                btn("Optimize image", "image", "", a.id) +
-                "</div></article>",
-            )
-            .join("") +
-          "</div>"
-      : empty("Sync your Shopify files to load images."),
-    btn("Refresh library", "sync"),
+  return (
+    panel(
+      "Image library",
+      state.assets.length
+        ? '<div class="filters"><input id="asset-filter" type="search" aria-label="Filter image library" placeholder="Filter by name" value="' +
+            esc(imageSearch) +
+            '"><span id="batch-count">' +
+            selectedImages.size +
+            " selected</span>" +
+            btn("Preview selected", "batch-settings") +
+            '</div><div class="gallery">' +
+            state.assets
+              .map(
+                (a) =>
+                  '<article class="asset" data-name="' +
+                  esc(a.name) +
+                  '" ' +
+                  (a.name.toLowerCase().includes(imageSearch) ? "" : "hidden") +
+                  '><img loading="lazy" src="' +
+                  safeImage(a.url) +
+                  '" alt="' +
+                  esc(a.name) +
+                  '"><div><h3>' +
+                  esc(a.name) +
+                  '</h3><label><input name="batch-image" type="checkbox" value="' +
+                  esc(a.id) +
+                  '" ' +
+                  (selectedImages.has(a.id) ? "checked" : "") +
+                  "> Select</label>" +
+                  btn("Optimize image", "image", "", a.id) +
+                  "</div></article>",
+              )
+              .join("") +
+            "</div>"
+        : empty("Sync your Shopify files to load images."),
+      btn("Refresh library", "sync"),
+    ) + batchPanel()
   );
 }
 function history() {
-  return panel(
-    "Change history",
-    state.history.length
-      ? table(
-          ["Asset", "Changed (UTC)", "State", "Size change", "Action"],
-          state.history.map((c) => [
-            esc(c.name),
-            esc(c.created),
-            pill(c.status),
-            c.kind === "image"
-              ? kb(c.oldBytes) + " → " + kb(c.newBytes)
-              : "Theme update",
-            c.status === "applied"
-              ? btn("Restore", "askrestore", "", c.id)
-              : "—",
-          ]),
-        )
-      : empty("Applied changes and their backups will appear here."),
-    btn("Check status", "reconcile"),
+  return (
+    panel(
+      "Change history",
+      state.history.length
+        ? table(
+            ["Asset", "Changed (UTC)", "State", "Size change", "Action"],
+            state.history.map((c) => [
+              esc(c.name),
+              esc(c.created),
+              pill(c.status),
+              c.kind === "image"
+                ? kb(c.oldBytes) + " → " + kb(c.newBytes)
+                : "Theme update",
+              c.status === "applied"
+                ? btn("Restore", "askrestore", "", c.id)
+                : "—",
+            ]),
+          )
+        : empty("Applied changes and their backups will appear here."),
+      btn("Check status", "reconcile"),
+    ) + workspaces(true)
   );
 }
 function reports() {
@@ -499,6 +601,20 @@ function reports() {
     .filter((s) => s.done)
     .map((s) => [s.id, "#" + s.id + " · " + s.started]);
   return (
+    coverageSummary() +
+    panel(
+      "Approved theme change results",
+      state.workspaces.length
+        ? table(
+            ["Theme", "State", ""],
+            state.workspaces.map((w) => [
+              esc(w.name),
+              pill(w.state),
+              btn("View change results", "theme-open", "", w.id),
+            ]),
+          )
+        : empty("Validate an approved change to compare both theme previews."),
+    ) +
     panel(
       "Compare lab scans",
       runs.length > 1
@@ -565,13 +681,90 @@ function render() {
     "</p></div>" +
     action +
     "</div>" +
-    [overview, scannerView, issues, optimize, images, reports, history][i]();
+    [
+      overview,
+      scannerView,
+      issues,
+      optimize,
+      images,
+      reports,
+      history,
+      scanResults,
+      () => workspaces(true),
+    ][i]();
 }
 async function refresh() {
   state = await api("state");
   render();
 }
 async function run(action, id, el) {
+  if (action === "decision") {
+    const f = state.recommendations[Number(id)];
+    modal(
+      "<h2>" +
+        esc(f.title) +
+        "</h2><p>" +
+        esc(f.evidence) +
+        "</p><code>" +
+        esc(f.resource) +
+        "</code>" +
+        table(
+          ["Decision", "Assessment"],
+          [
+            "confidence",
+            "risk",
+            "eligibility",
+            "impact",
+            "cost",
+            "dependencies",
+            "validation",
+          ].map((k) => [esc(k), esc(f[k])]),
+        ) +
+        "<details><summary>Affected pages (" +
+        f.pages.length +
+        ")</summary>" +
+        f.pages.map((p) => "<p><code>" + esc(p) + "</code></p>").join("") +
+        "</details>",
+    );
+    return;
+  }
+  if (action.startsWith("batch-")) return batchAction(action, id);
+  if (action.startsWith("theme-")) return themeAction(action, id);
+  if (action === "retry-page" || action === "retry") {
+    await api("retry", {
+      scan: state.scans[0].id,
+      task: action === "retry-page" ? Number(id) : null,
+    });
+    await refresh();
+    toast("Failed checks queued for retry.");
+    return;
+  }
+  if (action === "run-results") {
+    const rows = await api("report?id=" + encodeURIComponent(id));
+    modal(
+      "<h2>Scan #" +
+        Number(id) +
+        "</h2>" +
+        (rows.length
+          ? table(
+              ["Page", "Device", "LCP", "Transfer"],
+              rows.map((r) => [
+                esc(short(r.url)),
+                esc(r.device),
+                sec(r.metrics.lcp),
+                kb(r.metrics.bytes),
+              ]),
+            )
+          : empty("No completed measurements.")),
+    );
+    return;
+  }
+  if (action === "scope") {
+    await api("scope", { prefix: $("#scan-prefix").value });
+    await refresh();
+    toast("Scope saved for new scans.");
+    return;
+  }
   if (action === "schedule") {
     await api("schedule", { hours: Number($("#cadence").value) });
     await refresh();

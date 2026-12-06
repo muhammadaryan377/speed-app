@@ -6,6 +6,8 @@ A Shopify storefront performance workbench with a working local catalog and a st
 
 [View the mobile image library](docs/mobile-images.webp). Use **Jump to** or **Ctrl/Cmd + K** to find any screen.
 
+[Theme workflow, release evidence and deployment instructions](docs/release-verification.md)
+
 ## Run on Windows, macOS, or Linux
 
 With Docker Desktop or Docker Engine and Compose installed, run:
@@ -40,9 +42,11 @@ On Linux install browser system libraries with `python -m playwright install --w
 | Overview | Current coverage, measured LCP, CLS and network transfer per page, priority findings, device selection |
 | Scanner | Sitemap and link discovery, homepage/product/collection/cart/blog/search URLs, separate mobile and desktop jobs, failed-task retry, daily or weekly scheduling, automatic queue recovery on restart |
 | Performance Issues | Page-specific evidence, resource URL, device profile, severity, and next action |
-| Optimize Website | Approval matrix, guided theme work, image review and validated automatic changes to app-owned fixture assets |
+| Optimize Website | Select and duplicate a theme, preview exact file changes, approve a batch, validate both versions and review publication |
 | Image Optimization | Shopify image inventory, original and optimized previews, compression, resize, format export, shared-asset approval and conflict detection |
 | Reports & Analytics | Page/device-matched scan comparison, Lighthouse Core Web Vital lab diagnostics and TBT, transfer, JS CPU, blocking stylesheet timing, request counts, optional origin-level CrUX field data |
+| Scan Results | Measurements for individual historical scans and page/device pairs |
+| Backup & Recovery | Theme audit history, conflict-checked file rollback and approved publication recovery |
 | History & Backups | Change status, saved originals, source fingerprint checks, restore and asynchronous Shopify verification |
 
 ## Connect a Shopify development store
@@ -64,9 +68,9 @@ Each task collects network transfer, browser execution, DOM, rendered images, fo
 
 ## Ownership and approvals
 
-The production app requests file access only. Merchant-approved image replacement preserves the Shopify file ID and associations. In-place live replacements retain the original format. Download WebP or AVIF conversions as separate files. Responsive sizes and priority changes belong at the placement using the image. The app block provides this behavior for merchant-selected placements.
+File access is the default. The duplicate-theme workflow requires separately enabled and approved theme scopes. Merchant-approved image replacement preserves the Shopify file ID and associations. In-place live replacements retain the original format. Download WebP or AVIF conversions as separate files. Responsive sizes and priority changes belong at the placement using the image. The app block provides this behavior for merchant-selected placements.
 
-Theme-owned JavaScript, CSS, fonts, Liquid and third-party integrations receive review guidance. Coverage in a single page load cannot establish that code is unused across a store. Automatic fixture minification and lazy loading validate both viewports and a variant interaction before applying. Checkout has no write endpoint. Applying an image or restoring a backup verifies its current hash first. Host backups and the SQLite database on encrypted persistent storage.
+Eligible duplicate-theme CSS, JavaScript and Liquid files support narrowly scoped reviewed transformations. Font changes, script removal and third-party integrations receive review guidance. Coverage in a single page load cannot establish that code is unused across a store. Automatic fixture minification and lazy loading validate both viewports and a variant interaction before applying. Checkout has no write endpoint. Applying an image or restoring a backup verifies its current hash first. Host backups and the SQLite database on encrypted persistent storage.
 
 ## Tests
 
@@ -74,4 +78,4 @@ Theme-owned JavaScript, CSS, fonts, Liquid and third-party integrations receive 
 python -m unittest discover -s tests -v
 ```
 
-The integration suite starts an isolated HTTP service and uses real Chromium. It checks all seven screens, mobile navigation, twelve page/device tasks, image preview and approval, stale-preview rejection, restore, validated fixture optimizations and cross-origin request rejection. The browser workflow uses fast diagnostics for the complete catalog. A separate test runs real Lighthouse mobile and desktop measurements. Shopify credential rotation and error handling use mocked API responses.
+The integration suite starts an isolated HTTP service and uses real Chromium. It checks merchant navigation, mobile navigation, twelve page/device tasks, image preview and approval, stale-preview rejection, restore, validated fixture optimizations and cross-origin request rejection. The browser workflow uses fast diagnostics for the complete catalog. A separate test runs real Lighthouse mobile and desktop measurements. Shopify credential rotation and error handling use mocked API responses.

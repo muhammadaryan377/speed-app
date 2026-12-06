@@ -73,3 +73,15 @@ class ShopifyCredentialTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 shop.shop_domain(domain)
+
+    def test_throttled_reads_retry_and_writes_surface_error(self):
+        busy = {"errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}]}
+        with (
+            patch.object(shop, "access_token", return_value="test"),
+            patch.object(shop.time, "sleep"),
+            patch.object(shop, "post", side_effect=[busy, {"data": {"shop": {}}}, busy]) as calls,
+        ):
+            self.assertEqual(shop.graphql("a.myshopify.com", "{shop{name}}"), {"shop": {}})
+            with self.assertRaisesRegex(ValueError, "Throttled"):
+                shop.graphql("a.myshopify.com", "mutation Test {test}")
+            self.assertEqual(calls.call_count, 3)

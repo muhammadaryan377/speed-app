@@ -7,8 +7,8 @@ import shutil
 import threading
 import time
 from PIL import Image, ImageOps
-from db import DATA, db
-import fixture, shop, scanner
+from db import DATA, db, next_id
+import fixture, shop, scanner, maintenance
 
 LOCK = threading.RLock()
 
@@ -63,6 +63,15 @@ def preview(store, asset, width, quality, fmt):
     if not item:
         raise ValueError("Refresh the image inventory")
     original = current(store, asset)
+    requested_format = fmt
+    with db() as c:
+        same = c.execute(
+            """SELECT 1 FROM changes t JOIN image_parameters p ON p.change_id=t.id
+            WHERE t.shop=? AND t.asset=? AND t.status='applied' AND t.new_hash=? AND p.width=? AND p.quality=? AND p.format=? LIMIT 1""",
+            (store, asset, digest(original), width, quality, fmt),
+        ).fetchone()
+    if same:
+        raise ValueError("Already optimized with these settings")
     with Image.open(io.BytesIO(original)) as src:
         if src.width * src.height > 40000000 or getattr(src, "is_animated", False):
             raise ValueError("Only still images up to 40 megapixels are supported")
@@ -81,6 +90,10 @@ def preview(store, asset, width, quality, fmt):
         im.thumbnail((width, 16000), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         kwargs = {"optimize": True} if fmt == "PNG" else {"quality": quality}
+        if im.getexif() and fmt in ("JPEG", "PNG", "WEBP", "AVIF"):
+            kwargs["exif"] = im.getexif().tobytes()
+        if fmt == "JPEG" and src.info.get("progressive"):
+            kwargs["progressive"] = True
         if im.info.get("icc_profile"):
             kwargs["icc_profile"] = im.info["icc_profile"]
         im.save(buf, fmt, **kwargs)
@@ -89,9 +102,12 @@ def preview(store, asset, width, quality, fmt):
     if len(candidate) >= len(original):
         raise ValueError("This version saves no bytes. Try a smaller width or lower quality.")
     with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        maintenance.reserve_backup(c, store, len(original) + len(candidate))
         ident = c.execute(
-            "INSERT INTO changes(shop,asset,name,old,new,mime,status,old_hash,new_hash) VALUES(?,?,?,?,?,?,'preview',?,?)",
+            "INSERT INTO changes(id,shop,asset,name,old,new,mime,status,old_hash,new_hash) VALUES(?,?,?,?,?,?,?,'preview',?,?)",
             (
+                next_id(c, "changes"),
                 store,
                 asset,
                 item["name"],
@@ -102,6 +118,10 @@ def preview(store, asset, width, quality, fmt):
                 digest(candidate),
             ),
         ).lastrowid
+        c.execute(
+            "INSERT INTO image_parameters VALUES(?,?,?,?)",
+            (ident, width, quality, requested_format),
+        )
     return dict(
         id=ident,
         canApply=can_apply,
@@ -144,6 +164,8 @@ def change(store, ident, restore=False):
                 if Image.MIME[src.format] != row["mime"]:
                     raise ValueError("Download format conversions as separate assets")
         target = row["old" if restore else "new"]
+        if digest(target) != row["old_hash" if restore else "new_hash"]:
+            raise ValueError("Saved asset failed integrity verification")
         mime = row["mime"]
         if restore and row["kind"] == "image":
             with Image.open(io.BytesIO(target)) as src:
@@ -257,8 +279,9 @@ def automatic(store, asset):
         validate_fixture(asset, old, new)
         with db() as c:
             ident = c.execute(
-                "INSERT INTO changes(shop,asset,name,old,new,mime,status,old_hash,new_hash,kind) VALUES(?,?,?,?,?,?,'preview',?,?,'theme')",
+                "INSERT INTO changes(id,shop,asset,name,old,new,mime,status,old_hash,new_hash,kind) VALUES(?,?,?,?,?,?,?,'preview',?,?,'theme')",
                 (
+                    next_id(c, "changes"),
                     store,
                     asset,
                     asset,

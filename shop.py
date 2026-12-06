@@ -9,6 +9,7 @@ import time
 import threading
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from cryptography.fernet import Fernet
 from db import db
 
@@ -17,7 +18,9 @@ KEY = os.getenv("SHOPIFY_API_KEY", "")
 SECRET = os.getenv("SHOPIFY_API_SECRET", "")
 VERSION = os.getenv("SHOPIFY_API_VERSION", "2026-10")
 SHOP_RE = re.compile(r"[a-z0-9][a-z0-9-]*\.myshopify\.com\Z")
-SCOPES = "read_files,write_files"
+SCOPES = "read_files,write_files" + (
+    ",read_themes,write_themes" if os.getenv("ENABLE_THEME_WRITES") == "1" else ""
+)
 
 
 def shop_domain(s):
@@ -100,11 +103,32 @@ def valid_callback(params):
 
 
 def graphql(shop, query, variables=None):
-    data = post(
-        f"https://{shop_domain(shop)}/admin/api/{VERSION}/graphql.json",
-        {"query": query, "variables": variables or {}},
-        {"X-Shopify-Access-Token": access_token(shop)},
-    )
+    readonly = not query.lstrip().startswith("mutation")
+    for attempt in range(3):
+        try:
+            data = post(
+                f"https://{shop_domain(shop)}/admin/api/{VERSION}/graphql.json",
+                {"query": query, "variables": variables or {}},
+                {"X-Shopify-Access-Token": access_token(shop)},
+            )
+        except HTTPError as exc:
+            delay = exc.headers.get("Retry-After", "")
+            if not readonly or attempt == 2 or exc.code not in (429, 502, 503, 504):
+                raise
+            if delay.isdigit() and int(delay) > 30:
+                raise ValueError("Shopify rate limit; try again later") from None
+            time.sleep(int(delay) if delay.isdigit() else 2**attempt)
+            continue
+        errors = data.get("errors") or []
+        if (
+            readonly
+            and attempt < 2
+            and errors
+            and all(e.get("extensions", {}).get("code") == "THROTTLED" for e in errors)
+        ):
+            time.sleep(2**attempt)
+            continue
+        break
     if data.get("errors"):
         raise ValueError(data["errors"][0]["message"])
     return data["data"]
