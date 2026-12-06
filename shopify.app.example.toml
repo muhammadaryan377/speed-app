@@ -1,0 +1,23 @@
+# Replace the client ID and deployment URL, then save as shopify.app.toml.
+client_id = "REPLACE_WITH_SHOPIFY_CLIENT_ID"
+name = "Speed App"
+application_url = "https://speed.example.com"
+embedded = false
+
+[access_scopes]
+use_legacy_install_flow = true
+scopes = "read_files,write_files"
+
+[auth]
+redirect_urls = ["https://speed.example.com/auth/callback"]
+
+[webhooks]
+api_version = "2026-10"
+
+[[webhooks.subscriptions]]
+topics = ["app/uninstalled"]
+uri = "/webhooks"
+
+[[webhooks.subscriptions]]
+compliance_topics = ["customers/data_request","customers/redact","shop/redact"]
+uri = "/webhooks"

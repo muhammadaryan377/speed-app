@@ -1,0 +1,41 @@
+{% if block.settings.image != blank %}
+  {%- liquid
+    assign loading = 'lazy'
+    assign priority = 'auto'
+    if block.settings.placement == 'hero'
+      assign loading = 'eager'
+      assign priority = 'high'
+    endif
+    assign alt_text = block.settings.alt | default: block.settings.image.alt
+  -%}
+  <div class="speed-app-media" {{ block.shopify_attributes }}>
+    {{
+      block.settings.image
+      | image_url: width: 2400
+      | image_tag: widths: '320, 480, 640, 800, 1024, 1440, 1920, 2400',
+        sizes: block.settings.sizes, loading: loading, fetchpriority: priority,
+        alt: alt_text, class: 'speed-app-image'
+    }}
+  </div>
+{% endif %}
+
+{% schema %}
+{
+  "name": "Responsive image",
+  "target": "section",
+  "stylesheet": "responsive-media.css",
+  "settings": [
+    {"type":"image_picker","id":"image","label":"Image"},
+    {"type":"text","id":"alt","label":"Alternative text"},
+    {"type":"select","id":"placement","label":"Placement","default":"below","options":[
+      {"value":"below","label":"Below the fold"},
+      {"value":"hero","label":"Main visible image"}
+    ]},
+    {"type":"select","id":"sizes","label":"Display width","default":"100vw","options":[
+      {"value":"100vw","label":"Full width"},
+      {"value":"(min-width: 750px) 50vw, 100vw","label":"Half width on desktop"},
+      {"value":"(min-width: 750px) 33vw, 100vw","label":"One third on desktop"}
+    ]}
+  ]
+}
+{% endschema %}

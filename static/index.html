@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#142b24" />
+    <title>Speed App · Store performance</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip navigation</a>
+    <div id="shell">
+      <aside>
+        <div class="brand">
+          <span class="brand-mark">ϟ</span> speed<span class="wordlight"
+            >app</span
+          >
+        </div>
+        <nav id="nav" aria-label="Workspace"></nav>
+        <div class="aside-foot">
+          <span class="status-dot"></span>
+          <span id="storelabel">Store workspace</span>
+        </div>
+      </aside>
+      <div class="body">
+        <header>
+          <button id="menu" aria-label="Toggle navigation">☰</button
+          ><span>Workspace</span><b>/</b><strong id="crumb">Overview</strong
+          ><span class="avatar">SA</span>
+        </header>
+        <main id="main" tabindex="-1"><p>Opening your workspace…</p></main>
+      </div>
+    </div>
+    <dialog id="modal">
+      <div id="dialog-content"></div>
+      <button id="close">Close</button>
+    </dialog>
+    <div id="toast" role="status"></div>
+  </body>
+</html>

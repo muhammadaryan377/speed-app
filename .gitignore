@@ -4,4 +4,4 @@ __pycache__/
 data/
 *.sqlite*
 test-results/
-
+node_modules/
