@@ -3,11 +3,17 @@ services:
     build: .
     init: true
     shm_size: 1gb
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
       - speed-data:/var/lib/speed-app
     environment:
+      ENABLE_THEME_WRITES: ${ENABLE_THEME_WRITES:-0}
       APP_URL: ${APP_URL:-}
       SHOPIFY_API_KEY: ${SHOPIFY_API_KEY:-}
       SHOPIFY_API_SECRET: ${SHOPIFY_API_SECRET:-}

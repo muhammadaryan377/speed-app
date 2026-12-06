@@ -5,6 +5,7 @@ import io
 import json
 import mimetypes
 import os
+import re
 import secrets
 import time
 from http import HTTPStatus
@@ -13,11 +14,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, urlsplit, urlencode
 from PIL import Image
 from db import ROOT, DATA, db, setup
-import fixture, scanner, shop, optimize
+import fixture, scanner, shop, optimize, themes, decisions, image_batch
 
 
 def dashboard(store):
     with db() as c:
+        scope = c.execute("SELECT prefix FROM scan_scopes WHERE shop=?", (store,)).fetchone()
         schedule = c.execute(
             "SELECT hours,next_at FROM schedules WHERE shop=?", (store,)
         ).fetchone()
@@ -42,6 +44,19 @@ def dashboard(store):
                 for f in result.get("findings", []):
                     findings.append({**f, "page": item["url"], "device": item["device"]})
                 tasks.append(item)
+        batches = [
+            dict(r)
+            for r in c.execute(
+                "SELECT id,state,created FROM image_batches WHERE shop=? ORDER BY rowid DESC LIMIT 50",
+                (store,),
+            )
+        ]
+        workspaces = [
+            dict(r)
+            for r in c.execute(
+                "SELECT id,name,state FROM theme_runs WHERE shop=? ORDER BY rowid DESC", (store,)
+            )
+        ]
         history = [
             dict(r)
             for r in c.execute(
@@ -58,12 +73,17 @@ def dashboard(store):
         ]
     return dict(
         shop=store,
+        scope=scope[0] if scope else "/",
         schedule=dict(schedule) if schedule else {"hours": 0},
         scans=scans,
         tasks=tasks,
         findings=findings,
+        recommendations=decisions.recommendations(findings),
         history=history,
         assets=assets,
+        workspaces=workspaces,
+        themeAccess=store == "demo" or os.getenv("ENABLE_THEME_WRITES") == "1",
+        batches=batches,
     )
 
 
@@ -136,7 +156,11 @@ class HTTP(BaseHTTPRequestHandler):
         except (ValueError, KeyError, TypeError, ModuleNotFoundError) as e:
             self.send(400, {"error": str(e)})
         except Exception as e:
-            self.send(502, {"error": str(e)[:250]})
+            print(json.dumps({"event": "request_failed", "kind": type(e).__name__}), flush=True)
+            self.send(
+                502,
+                {"error": "Upstream operation failed. Check its recorded state before retrying."},
+            )
 
     def route(self, post):
         u = urlsplit(self.path)
@@ -148,6 +172,13 @@ class HTTP(BaseHTTPRequestHandler):
             if not 0 <= n <= 2000000:
                 raise ValueError("Request too large")
             body = self.rfile.read(n)
+        if path == "/healthz" and not post:
+            with db() as c:
+                c.execute("SELECT 1 FROM scans LIMIT 1").fetchone()
+            ready = scanner.WORKER and scanner.WORKER.is_alive()
+            return self.send(
+                200 if ready else 503, {"status": "ready" if ready else "worker unavailable"}
+            )
         if path == "/webhooks" and post:
             expected = base64.b64encode(hmac.digest(shop.SECRET.encode(), body, "sha256")).decode()
             if not shop.SECRET or not hmac.compare_digest(
@@ -156,10 +187,34 @@ class HTTP(BaseHTTPRequestHandler):
                 raise PermissionError("Invalid webhook signature")
             store = shop.shop_domain(self.headers.get("X-Shopify-Shop-Domain", ""))
             topic = self.headers.get("X-Shopify-Topic", "")
+            payload = json.loads(body or b"{}")
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid webhook payload")
+            reported = payload.get("myshopify_domain") or payload.get("shop_domain")
+            if reported and reported != store:
+                raise PermissionError("Webhook store mismatch")
+            event_id = self.headers.get("X-Shopify-Event-Id", "")
             if topic in ("shop/redact", "app/uninstalled"):
                 with db() as c:
                     import shutil
 
+                    if (
+                        event_id
+                        and not c.execute(
+                            "INSERT OR IGNORE INTO webhook_events VALUES(?,?,?)",
+                            (store, event_id, time.time()),
+                        ).rowcount
+                    ):
+                        return self.send(200, {})
+
+                    c.execute(
+                        "DELETE FROM retry_tasks WHERE task IN(SELECT t.id FROM tasks t JOIN scans s ON t.scan=s.id WHERE s.shop=?)",
+                        (store,),
+                    )
+                    c.execute(
+                        "DELETE FROM scan_limits WHERE scan IN(SELECT id FROM scans WHERE shop=?)",
+                        (store,),
+                    )
                     for r in c.execute("SELECT id FROM scans WHERE shop=?", (store,)):
                         shutil.rmtree(DATA / "captures" / str(r[0]), ignore_errors=True)
                     c.execute(
@@ -167,12 +222,34 @@ class HTTP(BaseHTTPRequestHandler):
                         (store,),
                     )
                     for table in (
+                        "theme_files",
+                        "theme_events",
+                        "theme_checks",
+                        "theme_publications",
+                    ):
+                        c.execute(
+                            f"DELETE FROM {table} WHERE run IN (SELECT id FROM theme_runs WHERE shop=?)",
+                            (store,),
+                        )
+                    c.execute(
+                        "DELETE FROM image_items WHERE batch IN(SELECT id FROM image_batches WHERE shop=?)",
+                        (store,),
+                    )
+                    c.execute("DELETE FROM image_batches WHERE shop=?", (store,))
+                    c.execute("DELETE FROM theme_runs WHERE shop=?", (store,))
+                    c.execute(
+                        "DELETE FROM image_parameters WHERE change_id IN(SELECT id FROM changes WHERE shop=?)",
+                        (store,),
+                    )
+                    for table in (
                         "scans",
                         "sessions",
+                        "oauth_states",
                         "changes",
                         "assets",
                         "uploads",
                         "schedules",
+                        "scan_scopes",
                         "stores",
                     ):
                         c.execute(f"DELETE FROM {table} WHERE shop=?", (store,))
@@ -185,6 +262,10 @@ class HTTP(BaseHTTPRequestHandler):
                     raise ValueError("Configure APP_URL and Shopify app credentials first")
                 domain = shop.shop_domain(q.get("shop", "").lower())
                 state = secrets.token_urlsafe(32)
+                with db() as c:
+                    c.execute(
+                        "INSERT INTO oauth_states VALUES(?,?,?)", (state, domain, time.time() + 600)
+                    )
                 params = urlencode(
                     dict(
                         client_id=shop.KEY,
@@ -206,6 +287,14 @@ class HTTP(BaseHTTPRequestHandler):
                 ):
                     raise PermissionError("Invalid OAuth callback")
                 store = shop.shop_domain(q["shop"])
+                with db() as c:
+                    if not c.execute(
+                        "DELETE FROM oauth_states WHERE id=? AND shop=? AND expires>?",
+                        (state, store, time.time()),
+                    ).rowcount:
+                        raise PermissionError(
+                            "Shopify authorization has expired or was already used"
+                        )
                 shop.install(store, q["code"])
                 session = secrets.token_urlsafe(48)
                 with db() as c:
@@ -227,12 +316,33 @@ class HTTP(BaseHTTPRequestHandler):
                     with Image.open(io.BytesIO(blob)) as im:
                         mime = Image.MIME[im.format]
                     return self.send(200, blob, mime)
+                theme = q.get("preview_theme_id", "1")
+                if not re.fullmatch(r"1|demo-[a-zA-Z0-9-]{16,64}", theme):
+                    raise ValueError("Unknown preview theme")
                 if asset in fixture.FILES:
-                    return self.send(
-                        200, (fixture.DATA / asset).read_bytes(), mimetypes.guess_type(asset)[0]
+                    data = (fixture.DATA / asset).read_bytes()
+                    if theme != "1":
+                        with db() as c:
+                            entry = c.execute(
+                                "SELECT body FROM demo_theme_assets WHERE theme=? AND name=?",
+                                (theme, "assets/" + asset),
+                            ).fetchone()
+                        if not entry:
+                            return self.send(404, {})
+                        data = entry["body"].encode()
+                    return self.send(200, data, mimetypes.guess_type(asset)[0])
+                html = fixture.html(path.removeprefix("/fixture"))
+                if "preview_theme_id" in q:
+                    html = html.replace(
+                        "<head>", '<head><meta name="speed-fixture-theme" content="' + theme + '">'
                     )
-                return self.send(200, fixture.html(self.path.removeprefix("/fixture")), "text/html")
-            if path in ("/", "/app.js", "/style.css"):
+                    for filename in fixture.FILES:
+                        html = html.replace(
+                            "/fixture/" + filename,
+                            "/fixture/" + filename + "?preview_theme_id=" + theme,
+                        )
+                return self.send(200, html, "text/html")
+            if path in ("/", "/app.js", "/theme-ui.js", "/style.css"):
                 name = "index.html" if path == "/" else path[1:]
                 return self.send(
                     200,
@@ -251,6 +361,47 @@ class HTTP(BaseHTTPRequestHandler):
             ):
                 raise PermissionError("Invalid request origin")
             data = json.loads(body or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
+            if path == "/api/scope":
+                scanner.set_scope(store, data["prefix"])
+                return self.send(200, {"ok": True})
+            if path.startswith("/api/image-batch/"):
+                key = data["key"]
+                if path.endswith("/create"):
+                    image_batch.create(
+                        store, key, data["assets"], int(data["width"]), int(data["quality"])
+                    )
+                elif path.endswith("/approve"):
+                    image_batch.approve(store, key, data["approval"])
+                elif path.endswith("/verify"):
+                    with db() as c:
+                        c.execute(
+                            "UPDATE image_batches SET state='applying' WHERE shop=? AND id=? AND state='verifying'",
+                            (store, key),
+                        )
+                else:
+                    return self.send(404, {})
+                scanner.EVENT.set()
+                return self.send(200, image_batch.view(store, key))
+            if path.startswith("/api/theme/"):
+                op = path.rsplit("/", 1)[-1]
+                run = data.get("run", "")
+                if op == "duplicate":
+                    run = themes.duplicate(store, data["source"], data["key"])
+                elif op == "plan":
+                    themes.plan(store, run, data["files"])
+                elif op in ("apply", "restore"):
+                    themes.execute(store, run, data["approval"], op == "restore")
+                elif op == "validate":
+                    themes.queue_checks(store, run)
+                elif op == "revert":
+                    themes.revert_publication(store, run, data["confirmation"])
+                elif op == "publish":
+                    themes.publish(store, run, data["confirmation"])
+                else:
+                    return self.send(404, {})
+                return self.send(200, themes.snapshot(store, run))
             if path == "/api/scan":
                 return self.send(202, {"id": scanner.new_scan(store)})
             if path == "/api/schedule":
@@ -283,6 +434,10 @@ class HTTP(BaseHTTPRequestHandler):
                     if not row:
                         raise ValueError("No scan available")
                     c.execute(
+                        "DELETE FROM retry_tasks WHERE task IN(SELECT id FROM tasks WHERE scan=? AND status='failed')",
+                        (row[0],),
+                    )
+                    c.execute(
                         "UPDATE tasks SET status='queued',error=NULL WHERE scan=? AND status='failed'",
                         (row[0],),
                     )
@@ -294,6 +449,28 @@ class HTTP(BaseHTTPRequestHandler):
             else:
                 return self.send(404, {})
             return self.send(200, {"ok": True})
+        if path == "/api/image-batch":
+            return self.send(200, image_batch.view(store, q["key"]))
+        if path == "/api/image-thumb":
+            side = q.get("side")
+            if side not in ("old", "new"):
+                raise ValueError("Invalid side")
+            with db() as c:
+                r = c.execute(
+                    f"SELECT {side} FROM changes WHERE shop=? AND id=? AND kind='image'",
+                    (store, int(q["id"])),
+                ).fetchone()
+            if not r:
+                return self.send(404, {})
+            url = optimize.thumb(r[0])
+            prefix, encoded = url.split(",", 1)
+            return self.send(200, base64.b64decode(encoded), prefix[5:].split(";")[0])
+        if path == "/api/themes":
+            return self.send(200, themes.themes(store))
+        if path == "/api/theme/workspace":
+            return self.send(200, themes.snapshot(store, q["run"]))
+        if path == "/api/theme/assets":
+            return self.send(200, themes.candidates(store, q["run"]))
         if path == "/api/state":
             return self.send(200, dashboard(store))
         if path == "/api/field":

@@ -804,3 +804,26 @@ dialog code {
   color: var(--muted);
   margin: 8px 0;
 }
+
+.file-list {
+  display: grid;
+  gap: 6px;
+  max-height: 40vh;
+  overflow: auto;
+}
+.file-list input {
+  min-height: 0;
+}
+dialog pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--canvas);
+  padding: 10px;
+}
+dialog details {
+  margin: 12px 0;
+}
+dialog summary {
+  cursor: pointer;
+  font-weight: 600;
+}

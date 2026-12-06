@@ -16,6 +16,14 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run test:transforms
       - run: python -m pip install -r requirements.txt
       - run: python -m playwright install --with-deps chromium
       - run: python -m unittest discover -s tests -v
+      - run: docker build -t speed-app:ci .
+      - name: Smoke-test the packaged service
+        run: |
+          docker run -d --name speed-app-ci -p 127.0.0.1:8080:8080 speed-app:ci
+          trap 'docker logs speed-app-ci; docker rm -f speed-app-ci' EXIT
+          curl --fail --retry 12 --retry-all-errors --retry-delay 2 http://127.0.0.1:8080/healthz

@@ -6,6 +6,8 @@ embedded = false
 
 [access_scopes]
 use_legacy_install_flow = true
+# With Shopify theme-write approval and ENABLE_THEME_WRITES=1, use
+# scopes = "read_files,write_files,read_themes,write_themes" and reauthorize.
 scopes = "read_files,write_files"
 
 [auth]
