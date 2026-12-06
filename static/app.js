@@ -343,6 +343,62 @@ function scanSchedule() {
         : ""),
   );
 }
+function coverageSummary() {
+  const scan = state.scans[0];
+  if (!scan) return "";
+  const skipped = state.skips.reduce((n, s) => n + s.pages, 0);
+  const devices = ["Mobile", "Desktop"].map((d) => {
+    const rows = state.tasks.filter((t) => t.device === d);
+    const count = (status) => rows.filter((t) => t.status === status).length;
+    return [
+      d,
+      scan.tracked ? rows.length + skipped : rows.length + "+",
+      count("complete"),
+      scan.tracked ? skipped : "Unknown",
+      count("failed"),
+      rows.length - count("complete") - count("failed"),
+    ];
+  });
+  const failures = state.tasks.filter((t) => t.status === "failed");
+  const canRetry = ["failed", "partial"].includes(scan.status);
+  return panel(
+    "Coverage by device · scan #" + scan.id,
+    table(
+      [
+        "Device",
+        "Discovered",
+        "Tested successfully",
+        "Skipped",
+        "Failed",
+        "Pending",
+      ],
+      devices,
+    ) +
+      (state.skips.length
+        ? "<p>" +
+          state.skips.map((s) => esc(s.reason) + " · " + s.pages).join(" / ") +
+          "</p>"
+        : "") +
+      (!scan.tracked
+        ? "<p>Skipped pages were not recorded for this scan.</p>"
+        : "") +
+      (scan.error ? "<p>" + esc(scan.error) + "</p>" : "") +
+      (failures.length
+        ? table(
+            ["Failed page", "Device", "Reason", ""],
+            failures.map((t) => [
+              esc(short(t.url)),
+              esc(t.device),
+              esc(t.error || "No reason recorded"),
+              canRetry
+                ? btn("Retry this check", "retry-page", "", t.id)
+                : "Queued scan active",
+            ]),
+          )
+        : ""),
+    canRetry && failures.length ? btn("Retry failed checks", "retry") : "",
+  );
+}
 function scannerView() {
   const s = state.scans[0];
   return (
@@ -366,7 +422,6 @@ function scannerView() {
             '%"></i></span>' +
             (s.error ? '<p class="error">' + esc(s.error) + "</p>" : "")
         : empty("Start a scan to discover your storefront."),
-      s?.failed || s?.status === "failed" ? btn("Retry failed", "retry") : "",
     ) +
     panel(
       "Storefront scope",
@@ -376,6 +431,7 @@ function scannerView() {
         btn("Save scope", "scope") +
         "</div><small>Applies to new scans. Use / for all discoverable storefront pages.</small>",
     ) +
+    coverageSummary() +
     scanSchedule() +
     panel(
       "Page queue",
@@ -517,25 +573,27 @@ function images() {
   );
 }
 function history() {
-  return panel(
-    "Change history",
-    state.history.length
-      ? table(
-          ["Asset", "Changed (UTC)", "State", "Size change", "Action"],
-          state.history.map((c) => [
-            esc(c.name),
-            esc(c.created),
-            pill(c.status),
-            c.kind === "image"
-              ? kb(c.oldBytes) + " → " + kb(c.newBytes)
-              : "Theme update",
-            c.status === "applied"
-              ? btn("Restore", "askrestore", "", c.id)
-              : "—",
-          ]),
-        )
-      : empty("Applied changes and their backups will appear here."),
-    btn("Check status", "reconcile"),
+  return (
+    panel(
+      "Change history",
+      state.history.length
+        ? table(
+            ["Asset", "Changed (UTC)", "State", "Size change", "Action"],
+            state.history.map((c) => [
+              esc(c.name),
+              esc(c.created),
+              pill(c.status),
+              c.kind === "image"
+                ? kb(c.oldBytes) + " → " + kb(c.newBytes)
+                : "Theme update",
+              c.status === "applied"
+                ? btn("Restore", "askrestore", "", c.id)
+                : "—",
+            ]),
+          )
+        : empty("Applied changes and their backups will appear here."),
+      btn("Check status", "reconcile"),
+    ) + workspaces(true)
   );
 }
 function reports() {
@@ -543,6 +601,20 @@ function reports() {
     .filter((s) => s.done)
     .map((s) => [s.id, "#" + s.id + " · " + s.started]);
   return (
+    coverageSummary() +
+    panel(
+      "Approved theme change results",
+      state.workspaces.length
+        ? table(
+            ["Theme", "State", ""],
+            state.workspaces.map((w) => [
+              esc(w.name),
+              pill(w.state),
+              btn("View change results", "theme-open", "", w.id),
+            ]),
+          )
+        : empty("Validate an approved change to compare both theme previews."),
+    ) +
     panel(
       "Compare lab scans",
       runs.length > 1
@@ -658,6 +730,15 @@ async function run(action, id, el) {
   }
   if (action.startsWith("batch-")) return batchAction(action, id);
   if (action.startsWith("theme-")) return themeAction(action, id);
+  if (action === "retry-page" || action === "retry") {
+    await api("retry", {
+      scan: state.scans[0].id,
+      task: action === "retry-page" ? Number(id) : null,
+    });
+    await refresh();
+    toast("Failed checks queued for retry.");
+    return;
+  }
   if (action === "run-results") {
     const rows = await api("report?id=" + encodeURIComponent(id));
     modal(

@@ -1,3 +1,4 @@
+import hashlib
 import gzip
 import io
 import http.client
@@ -26,15 +27,8 @@ PROXY = 0
 WORKER = None
 
 
-def canonical(raw, base):
-    u = urlsplit(urljoin(base, raw))
-    b = urlsplit(base)
-    if (u.scheme, u.netloc) != (b.scheme, b.netloc) or u.username or u.password:
-        return
-    path = u.path or "/"
-    if base.startswith("http://127.0.0.1") and not path.startswith("/fixture/"):
-        return
-    if any(
+def restricted(path):
+    return path.startswith("/cart/") or any(
         x in path.lower().split("/")
         for x in (
             "checkout",
@@ -45,9 +39,20 @@ def canonical(raw, base):
             "password",
             "customer_authentication",
         )
-    ):
+    )
+
+
+def canonical(raw, base):
+    u = urlsplit(urljoin(base, raw))
+    b = urlsplit(base)
+    if (u.scheme, u.netloc) != (b.scheme, b.netloc) or u.username or u.password:
         return
-    if path.startswith("/cart/") or path.lower().endswith(
+    path = u.path or "/"
+    if base.startswith("http://127.0.0.1") and not path.startswith("/fixture/"):
+        return
+    if restricted(path):
+        return
+    if path.lower().endswith(
         (
             ".xml",
             ".js",
@@ -163,6 +168,28 @@ def set_scope(shop, prefix):
         )
 
 
+def record_skip(c, scan, page, reason):
+    key = hashlib.sha256(page.encode()).hexdigest()
+    c.execute("INSERT OR IGNORE INTO scan_skips VALUES(?,?,?)", (scan, key, reason))
+
+
+def discover(c, scan, urls, base):
+    def eligible():
+        for raw in urls:
+            url = canonical(raw, base)
+            if url:
+                yield url
+                continue
+            parsed = urlsplit(urljoin(base, raw))
+            if (parsed.scheme, parsed.netloc) == (
+                urlsplit(base).scheme,
+                urlsplit(base).netloc,
+            ) and restricted(parsed.path):
+                record_skip(c, scan, parsed.path, "Restricted storefront route")
+
+    enqueue(c, scan, eligible())
+
+
 def enqueue(c, scan, urls):
     scope = c.execute("SELECT prefix FROM scan_limits WHERE scan=?", (scan,)).fetchone()
     prefix = scope[0] if scope else "/"
@@ -174,6 +201,7 @@ def enqueue(c, scan, urls):
             parsed = urlsplit(u)
             path = parsed.path.removeprefix("/fixture") if parsed.scheme == "http" else parsed.path
             if prefix != "/" and path != prefix and not path.startswith(prefix + "/"):
+                record_skip(c, scan, u, "Outside scan scope")
                 continue
             for d in DEVICES:
                 yield scan, u, d
@@ -331,29 +359,59 @@ def measured_page(browser, task, base, debug_port):
     return value
 
 
+def retry_failed(store, scan=None, task=None):
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute(
+            "SELECT id,status FROM scans WHERE shop=? AND (? IS NULL OR id=?) ORDER BY id DESC LIMIT 1",
+            (store, scan, scan),
+        ).fetchone()
+        if not row or row["status"] not in ("partial", "failed"):
+            raise ValueError("Choose a finished scan with failed pages.")
+        params = (row["id"], task, task)
+        failed = "SELECT id FROM tasks WHERE scan=? AND status='failed' AND (? IS NULL OR id=?)"
+        if not c.execute(failed, params).fetchone():
+            raise ValueError("No matching failed page to retry.")
+        c.execute("DELETE FROM retry_tasks WHERE task IN (" + failed + ")", params)
+        c.execute(
+            "UPDATE tasks SET status='queued',error=NULL WHERE id IN (" + failed + ")", params
+        )
+        c.execute("INSERT OR IGNORE INTO targeted_retries VALUES(?)", (row["id"],))
+        c.execute("UPDATE scans SET status='queued' WHERE id=?", (row["id"],))
+    EVENT.set()
+
+
 def process(scan, shop):
     base = base_url(shop)
     with db() as c:
-        c.execute("UPDATE scans SET status='running',error='' WHERE id=?", (scan,))
+        targeted = bool(
+            c.execute("SELECT 1 FROM targeted_retries WHERE scan=?", (scan,)).fetchone()
+        )
+        c.execute(
+            "UPDATE scans SET status='running',error=CASE WHEN ? THEN error ELSE '' END WHERE id=?",
+            (targeted, scan),
+        )
         c.execute(
             "INSERT OR IGNORE INTO scan_limits SELECT ?,coalesce((SELECT prefix FROM scan_scopes WHERE shop=?),'/')",
             (scan, shop),
         )
-        enqueue(
-            c,
-            scan,
-            [base + u for u in PAGES]
-            if shop == "demo"
-            else [base + "/", base + "/cart", base + "/search?q=shop"],
-        )
-    if shop != "demo":
+        if not targeted:
+            c.execute("INSERT OR IGNORE INTO coverage_tracking VALUES(?)", (scan,))
+            enqueue(
+                c,
+                scan,
+                [base + u for u in PAGES]
+                if shop == "demo"
+                else [base + "/", base + "/cart", base + "/search?q=shop"],
+            )
+    if shop != "demo" and not targeted:
         try:
             urls = []
             for raw in sitemap(base):
-                urls.append(canonical(raw, base))
+                urls.append(raw)
                 if len(urls) >= 250:
                     with db() as c:
-                        enqueue(c, scan, urls)
+                        discover(c, scan, urls, base)
                     urls.clear()
         except Exception as e:
             with db() as c:
@@ -363,7 +421,7 @@ def process(scan, shop):
                 )
         finally:
             with db() as c:
-                enqueue(c, scan, urls)
+                discover(c, scan, urls, base)
     with sync_playwright() as p:
         args = ["--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
         with socket.socket() as sock:
@@ -410,7 +468,8 @@ def process(scan, shop):
 
                             shutil.rmtree(DATA / "captures" / str(scan), ignore_errors=True)
                             return
-                        enqueue(c, scan, [canonical(u, base) for u in links])
+                        if not targeted:
+                            discover(c, scan, links, base)
                         c.execute(
                             "UPDATE tasks SET status='complete',result=?,error=NULL WHERE id=? AND scan=?",
                             (json.dumps(value), task["id"], scan),
@@ -444,6 +503,7 @@ def process(scan, shop):
         finally:
             browser.close()
     with db() as c:
+        c.execute("DELETE FROM targeted_retries WHERE scan=?", (scan,))
         counts = c.execute(
             "SELECT COUNT(*),SUM(status='failed') FROM tasks WHERE scan=?", (scan,)
         ).fetchone()

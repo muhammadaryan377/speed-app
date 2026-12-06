@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import statistics
 import secrets
 import subprocess
 import threading
@@ -254,6 +255,49 @@ def put(store, row, name, content):
         )
 
 
+def verdicts(evidence):
+    pairs = {}
+    for result in evidence or []:
+        pairs.setdefault((result["device"], result["path"]), {})[result["theme"]] = result
+    rows = []
+    for (device, path), pair in sorted(pairs.items()):
+        for metric, floor in (("lcp", 100), ("cls", 0.01), ("bytes", 0)):
+            ranges = []
+            for side in ("original", "optimized"):
+                entry = pair.get(side, {})
+                samples = entry.get("metrics", {}).get("samples", [])
+                values = [s.get(metric) for s in samples]
+                if (
+                    not entry.get("error")
+                    and len(values) >= 3
+                    and all(isinstance(v, (int, float)) for v in values)
+                ):
+                    ranges.append((min(values), statistics.median(values), max(values)))
+            before = after = None
+            label = "Insufficient evidence"
+            if len(ranges) == 2:
+                (low, before, high), (new_low, after, new_high) = ranges
+                if low - new_high > floor:
+                    label = "Improved"
+                elif new_low - high > floor:
+                    label = "Worse"
+                elif max(high, new_high) - min(low, new_low) <= floor:
+                    label = "No material change"
+                else:
+                    label = "Too variable to call"
+            rows.append(
+                dict(
+                    device=device,
+                    path=path,
+                    metric=metric,
+                    before=before,
+                    after=after,
+                    verdict=label,
+                )
+            )
+    return rows
+
+
 def snapshot(store, run):
     row = detail(store, run)
     with db() as c:
@@ -281,6 +325,8 @@ def snapshot(store, run):
         {
             "name": f["name"],
             "state": f["state"],
+            "originalBytes": len(f["original"].encode()),
+            "approvedBytes": len(f["candidate"].encode()),
             "saved": len(f["original"].encode()) - len(f["candidate"].encode()),
             "diff": "".join(
                 difflib.unified_diff(
@@ -296,12 +342,71 @@ def snapshot(store, run):
     return {
         **row,
         "coverage": coverage,
+        "verdicts": verdicts(json.loads(row["evidence"] or "null")),
         "previous": dict(previous) if previous else None,
         "evidence": json.loads(row["evidence"] or "null"),
         "approval": token,
         "files": items,
         "events": events,
     }
+
+
+def check_changes(store, run):
+    """Observe an interrupted write without submitting or replaying any mutation."""
+    with LOCK:
+        row = detail(store, run)
+        if row["state"] not in ("applying", "restoring"):
+            raise ValueError("No interrupted batch to check.")
+        guard(store, row)
+        with db() as c:
+            batch = c.execute(
+                "SELECT * FROM theme_files WHERE run=? ORDER BY name", (run,)
+            ).fetchall()
+        goal = "applied" if row["state"] == "applying" else "restored"
+        observed = {}
+        resolved = []
+        for f in batch:
+            if digest(f["original"]) != f["old_hash"] or digest(f["candidate"]) != f["new_hash"]:
+                raise ValueError("Backup integrity check failed")
+            current = files(store, row, f["name"]).get(f["name"])
+            actual = digest(current) if current is not None else None
+            if actual == f["new_hash"]:
+                version = "Approved version"
+                matches = goal == "applied"
+            elif actual == f["old_hash"]:
+                version = "Original version"
+                matches = goal == "restored"
+            else:
+                observed[f["name"]] = (
+                    "Conflict · file changed or missing. Merchant edits preserved."
+                )
+                continue
+            # An opposite-direction request could still complete after this read.
+            pending_opposite = (goal, f["state"]) in (
+                ("restored", "sending"),
+                ("applied", "undoing"),
+            )
+            if matches and not pending_opposite:
+                resolved.append(f["name"])
+                observed[f["name"]] = version + " verified"
+            elif f["state"] in ("sending", "undoing"):
+                observed[f["name"]] = (
+                    version + " visible · request unresolved. Check again before retrying."
+                )
+            else:
+                observed[f["name"]] = version + " verified · awaiting batch completion"
+        with db() as c:
+            c.executemany(
+                "UPDATE theme_files SET state=? WHERE run=? AND name=?",
+                ((goal, run, name) for name in resolved),
+            )
+            if batch and len(resolved) == len(batch):
+                c.execute("UPDATE theme_runs SET state=? WHERE id=?", (goal, run))
+            c.execute(
+                "INSERT INTO theme_events(run,action,detail) VALUES(?,?,?)",
+                (run, "Change status checked", "; ".join(f"{k}: {v}" for k, v in observed.items())),
+            )
+        return {**snapshot(store, run), "observations": observed}
 
 
 def execute(store, run, approval, undo=False):
@@ -445,16 +550,31 @@ def process_checks(store, run):
                 path, device, side = check
                 key = row[side]
                 try:
-                    result = scanner.scan_page(
-                        browser,
-                        preview_url(store, key, path),
-                        device,
-                        scanner.base_url(store),
-                        expected_theme=key.rsplit("/", 1)[-1],
-                    )
-                    metrics = result["metrics"]
-                    metrics["controls"] = result["controls"]
-                    metrics["observedBlocking"] = metrics.pop("tbt")
+                    samples = []
+                    controls = None
+                    for _ in range(3):
+                        result = scanner.scan_page(
+                            browser,
+                            preview_url(store, key, path),
+                            device,
+                            scanner.base_url(store),
+                            expected_theme=key.rsplit("/", 1)[-1],
+                        )
+                        if controls is not None and controls != result["controls"]:
+                            raise ValueError(
+                                "Interactive controls varied between repeated measurements"
+                            )
+                        controls = result["controls"]
+                        sample = result["metrics"]
+                        sample["observedBlocking"] = sample.pop("tbt")
+                        samples.append(sample)
+                    metrics = {
+                        k: statistics.median([m[k] for m in samples])
+                        if all(isinstance(m.get(k), (int, float)) for m in samples)
+                        else None
+                        for k in samples[0]
+                    }
+                    metrics.update(samples=samples, controls=controls)
                     status, error = "complete", ""
                 except Exception as exc:
                     metrics, status, error = {}, "failed", str(exc)[:180]

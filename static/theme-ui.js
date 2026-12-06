@@ -59,6 +59,8 @@ function showWorkspace(w) {
     buttons.push(btn("Check duplication status", "theme-recover"));
   if (w.state === "validating")
     buttons.push(btn("Refresh progress", "theme-open", "", w.id));
+  if (["applying", "restoring"].includes(w.state))
+    buttons.unshift(btn("Check change status", "theme-check", "primary"));
   const progress = w.coverage.total
     ? "<p>" +
       w.coverage.done +
@@ -88,7 +90,9 @@ function showWorkspace(w) {
         f.saved +
         " source bytes saved · " +
         esc(f.state) +
-        "</summary><pre>" +
+        "</summary><p>" +
+        esc(w.observations?.[f.name] || "") +
+        "</p><pre>" +
         esc(f.diff) +
         "</pre></details>",
     )
@@ -115,6 +119,32 @@ function showWorkspace(w) {
       " " +
       previews +
       progress +
+      (w.observations
+        ? table(
+            ["File", "Current change status"],
+            Object.entries(w.observations).map(([name, status]) => [
+              esc(name),
+              esc(status),
+            ]),
+          )
+        : "") +
+      (w.files.length
+        ? table(
+            [
+              "Approved file preview",
+              "Original size",
+              "Optimized size",
+              "Source savings",
+            ],
+            w.files.map((f) => [
+              esc(f.name),
+              f.originalBytes.toLocaleString() + " B",
+              f.approvedBytes.toLocaleString() + " B",
+              f.saved.toLocaleString() + " B",
+            ]),
+          )
+        : "") +
+      themeVerdicts(w) +
       diffs +
       metrics +
       '<div class="actions">' +
@@ -125,6 +155,45 @@ function showWorkspace(w) {
         w.events.map((e) => [esc(e.created), esc(e.action), esc(e.detail)]),
       ) +
       "</details>",
+  );
+}
+function themeVerdicts(w) {
+  if (!w.verdicts?.length) return "";
+  const labels = { lcp: "LCP", cls: "CLS", bytes: "Transfer" };
+  function value(n, metric) {
+    if (n == null) return "—";
+    return metric === "bytes"
+      ? n.toLocaleString() + " B"
+      : metric === "lcp"
+        ? sec(n)
+        : n.toFixed(3);
+  }
+  return (
+    "<h3>Before and after</h3><p>" +
+    (w.files.length === 1
+      ? esc(w.files[0].name)
+      : "Combined effect of the approved files. Individual contributions were not measured.") +
+    " · Lab medians by page and device. Each theme was sampled three times for new validations. Directional verdicts require non-overlapping ranges with a gap above 100 ms for LCP, 0.01 for CLS, or zero bytes for transfer.</p>" +
+    ["Mobile", "Desktop"]
+      .map(
+        (device) =>
+          "<h4>" +
+          device +
+          "</h4>" +
+          table(
+            ["Page", "Metric", "Original", "Optimized", "Verdict"],
+            w.verdicts
+              .filter((r) => r.device === device)
+              .map((r) => [
+                esc(r.path),
+                labels[r.metric],
+                value(r.before, r.metric),
+                value(r.after, r.metric),
+                esc(r.verdict),
+              ]),
+          ),
+      )
+      .join("")
   );
 }
 async function themeAction(action, id) {
@@ -212,10 +281,17 @@ async function themeAction(action, id) {
     ].map((el) => el.value);
   if (op === "publish" || op === "revert")
     data.confirmation = $("#publish-name").value;
-  const result = await api(
-    "theme/" + (op === "recover" ? "duplicate" : op),
-    data,
-  );
+  let result;
+  try {
+    result = await api("theme/" + (op === "recover" ? "duplicate" : op), data);
+  } catch (error) {
+    if (op === "apply" || op === "restore") {
+      showWorkspace(
+        await api("theme/workspace?run=" + encodeURIComponent(workspace.id)),
+      );
+    }
+    throw error;
+  }
   await refresh();
   showWorkspace(result);
 }

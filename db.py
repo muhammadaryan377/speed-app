@@ -33,6 +33,14 @@ def setup():
         CREATE TABLE IF NOT EXISTS schedules(shop TEXT PRIMARY KEY,hours INTEGER,next_at INTEGER);
         CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY,shop TEXT,started TEXT DEFAULT CURRENT_TIMESTAMP,status TEXT,error TEXT DEFAULT '');
         CREATE TABLE IF NOT EXISTS scan_scopes(shop TEXT PRIMARY KEY,prefix TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS scan_skips(scan INTEGER,page_key TEXT,reason TEXT,PRIMARY KEY(scan,page_key));
+        CREATE TABLE IF NOT EXISTS coverage_tracking(scan INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS targeted_retries(scan INTEGER PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS remove_scan_extras AFTER DELETE ON scans BEGIN
+          DELETE FROM coverage_tracking WHERE scan=OLD.id;
+          DELETE FROM scan_skips WHERE scan=OLD.id;
+          DELETE FROM targeted_retries WHERE scan=OLD.id;
+        END;
         CREATE TABLE IF NOT EXISTS scan_limits(scan INTEGER PRIMARY KEY,prefix TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS retry_tasks(task INTEGER PRIMARY KEY,attempts INTEGER NOT NULL,after INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS webhook_events(shop TEXT,id TEXT,received INTEGER,PRIMARY KEY(shop,id));

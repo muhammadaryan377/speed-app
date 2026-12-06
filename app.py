@@ -26,11 +26,20 @@ def dashboard(store):
         scans = [
             dict(r)
             for r in c.execute(
-                """SELECT s.*,count(t.id) total,coalesce(sum(t.status='complete'),0) done,coalesce(sum(t.status='failed'),0) failed
+                """SELECT s.*,EXISTS(SELECT 1 FROM coverage_tracking WHERE scan=s.id) AS tracked,count(t.id) total,coalesce(sum(t.status='complete'),0) done,coalesce(sum(t.status='failed'),0) failed
           FROM scans s LEFT JOIN tasks t ON t.scan=s.id WHERE s.shop=? GROUP BY s.id ORDER BY s.id DESC""",
                 (store,),
             )
         ]
+        skips = []
+        if scans:
+            skips = [
+                dict(r)
+                for r in c.execute(
+                    "SELECT reason,count(*) pages FROM scan_skips WHERE scan=? GROUP BY reason",
+                    (scans[0]["id"],),
+                )
+            ]
         tasks = []
         findings = []
         if scans:
@@ -77,6 +86,7 @@ def dashboard(store):
         schedule=dict(schedule) if schedule else {"hours": 0},
         scans=scans,
         tasks=tasks,
+        skips=skips,
         findings=findings,
         recommendations=decisions.recommendations(findings),
         history=history,
@@ -389,6 +399,8 @@ class HTTP(BaseHTTPRequestHandler):
                 run = data.get("run", "")
                 if op == "duplicate":
                     run = themes.duplicate(store, data["source"], data["key"])
+                elif op == "check":
+                    return self.send(200, themes.check_changes(store, run))
                 elif op == "plan":
                     themes.plan(store, run, data["files"])
                 elif op in ("apply", "restore"):
@@ -426,26 +438,7 @@ class HTTP(BaseHTTPRequestHandler):
             elif path == "/api/reconcile":
                 optimize.reconcile(store)
             elif path == "/api/retry":
-                with db() as c:
-                    c.execute("BEGIN IMMEDIATE")
-                    row = c.execute(
-                        "SELECT id FROM scans WHERE shop=? ORDER BY id DESC LIMIT 1", (store,)
-                    ).fetchone()
-                    if not row:
-                        raise ValueError("No scan available")
-                    c.execute(
-                        "DELETE FROM retry_tasks WHERE task IN(SELECT id FROM tasks WHERE scan=? AND status='failed')",
-                        (row[0],),
-                    )
-                    c.execute(
-                        "UPDATE tasks SET status='queued',error=NULL WHERE scan=? AND status='failed'",
-                        (row[0],),
-                    )
-                    c.execute(
-                        "UPDATE scans SET status='queued' WHERE id=? AND status IN ('partial','failed')",
-                        (row[0],),
-                    )
-                scanner.EVENT.set()
+                scanner.retry_failed(store, data.get("scan"), data.get("task"))
             else:
                 return self.send(404, {})
             return self.send(200, {"ok": True})

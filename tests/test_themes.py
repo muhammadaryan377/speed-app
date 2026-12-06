@@ -8,6 +8,7 @@ import themes
 import fixture
 import maintenance
 import decisions
+import scanner
 
 
 class ThemeWorkspaces(unittest.TestCase):
@@ -67,8 +68,96 @@ class ThemeWorkspaces(unittest.TestCase):
             with self.assertRaises(ConnectionError):
                 themes.execute("demo", self.run_id, v["approval"])
         with patch.object(themes, "put", side_effect=AssertionError("duplicate write")):
-            themes.execute("demo", self.run_id, v["approval"])
+            result = themes.check_changes("demo", self.run_id)
+            self.assertIn("Approved version verified", result["observations"].values())
         self.assertEqual(themes.snapshot("demo", self.run_id)["state"], "applied")
+
+    def test_status_check_preserves_external_edit_and_unresolved_requests(self):
+        name = "assets/theme.css"
+        themes.plan("demo", self.run_id, [name])
+        v = themes.snapshot("demo", self.run_id)
+        with patch.object(themes, "put", side_effect=ConnectionError):
+            with self.assertRaises(ConnectionError):
+                themes.execute("demo", self.run_id, v["approval"])
+        with self.assertRaises(ValueError):
+            themes.check_changes("different-store", self.run_id)
+        status = themes.check_changes("demo", self.run_id)
+        self.assertIn("Original version visible", status["observations"][name])
+        self.assertEqual(status["files"][0]["state"], "sending")
+        themes.put("demo", v, name, "merchant edit")
+        with patch.object(themes, "put", side_effect=AssertionError("unexpected write")):
+            status = themes.check_changes("demo", self.run_id)
+            self.assertIn("Conflict", status["observations"][name])
+            self.assertEqual(status["state"], "applying")
+            self.assertEqual(themes.files("demo", v)[name], "merchant edit")
+
+    def test_status_check_finishes_interrupted_restore(self):
+        name = "assets/theme.css"
+        themes.plan("demo", self.run_id, [name])
+        v = themes.snapshot("demo", self.run_id)
+        themes.execute("demo", self.run_id, v["approval"])
+        put = themes.put
+
+        def lost(*args):
+            put(*args)
+            raise ConnectionError
+
+        with patch.object(themes, "put", side_effect=lost), self.assertRaises(ConnectionError):
+            themes.execute("demo", self.run_id, v["approval"], True)
+        result = themes.check_changes("demo", self.run_id)
+        self.assertEqual(result["state"], "restored")
+        self.assertIn("Original version verified", result["observations"][name])
+
+    def test_coverage_deduplicates_skips_and_targeted_retry_preserves_results(self):
+        base = "https://shop.example"
+        with storage.db() as c:
+            c.execute("INSERT INTO scans(id,shop,status) VALUES(5,'demo','partial')")
+            c.execute("INSERT INTO scan_limits VALUES(5,'/products')")
+            urls = [
+                "/products/a",
+                "/products/b",
+                "/collections/all",
+                "/account",
+                "/logo.png",
+                "https://other.example/b",
+            ]
+            scanner.discover(c, 5, urls * 2, base)
+            self.assertEqual(c.execute("SELECT count(*) FROM scan_skips").fetchone()[0], 2)
+            c.execute("UPDATE tasks SET status='failed',error='Unavailable' WHERE device='Mobile'")
+            c.execute("UPDATE tasks SET status='complete',result='{}' WHERE device='Desktop'")
+            task = c.execute("SELECT min(id) FROM tasks WHERE status='failed'").fetchone()[0]
+        with self.assertRaises(ValueError):
+            scanner.retry_failed("other", 5, task)
+        scanner.retry_failed("demo", 5, task)
+        with storage.db() as c:
+            self.assertEqual(
+                c.execute("SELECT count(*) FROM tasks WHERE status='queued'").fetchone()[0], 1
+            )
+            self.assertEqual(
+                c.execute("SELECT count(*) FROM tasks WHERE error='Unavailable'").fetchone()[0], 1
+            )
+            self.assertEqual(
+                c.execute("SELECT count(*) FROM tasks WHERE result='{}'").fetchone()[0], 2
+            )
+
+    def test_repeated_sample_verdicts(self):
+        def compare(before, after):
+            data = [
+                dict(
+                    theme=k,
+                    path="/p",
+                    device="Mobile",
+                    metrics={"samples": [{"lcp": n} for n in values]},
+                )
+                for k, values in (("original", before), ("optimized", after))
+            ]
+            return themes.verdicts(data)[0]["verdict"]
+
+        self.assertEqual(compare([900, 950, 1000], [500, 550, 600]), "Improved")
+        self.assertEqual(compare([500, 550, 600], [900, 950, 1000]), "Worse")
+        self.assertEqual(compare([500, 700, 900], [600, 710, 730]), "Too variable to call")
+        self.assertEqual(compare([500, 505, 510], [510, 515, 520]), "No material change")
+        self.assertEqual(compare([500], [490]), "Insufficient evidence")
 
     def test_guard_blocks_promoted_duplicate(self):
         v = themes.detail("demo", self.run_id)
