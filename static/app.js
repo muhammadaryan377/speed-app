@@ -146,8 +146,11 @@ let state,
   group = "All categories",
   activeAsset = "",
   preview = null,
+  settings = { width: 1200, quality: 80, format: "original" },
   reportHtml = "",
   reportToken = 0,
+  cadenceDraft = null,
+  issueQuery = "",
   toastTimer;
 async function api(path, data) {
   const res = await fetch(
@@ -161,7 +164,10 @@ async function api(path, data) {
         },
   );
   const v = await res.json();
-  if (!res.ok) throw Error(v.error || "Request failed");
+  if (!res.ok)
+    throw Object.assign(Error(v.error || "Request failed"), {
+      status: res.status,
+    });
   return v;
 }
 function toast(t) {
@@ -171,11 +177,17 @@ function toast(t) {
 }
 function modal(html) {
   $("#dialog-content").innerHTML = html;
+  const heading = $("#dialog-content h2");
+  if (heading) {
+    heading.id = "dialog-title";
+    heading.tabIndex = -1;
+  }
   if (!$("#modal").open) $("#modal").showModal();
+  heading?.focus();
 }
 function goto(i) {
   location.hash = slug(i);
-  document.body.classList.remove("open");
+  setMenu(false);
 }
 function active() {
   return ["running", "queued"].includes(state.scans[0]?.status);
@@ -193,21 +205,17 @@ function overview() {
   const s = state.scans[0],
     done = s?.done || 0,
     count = state.findings.length;
+  const coverage = s?.total ? Math.round((100 * done) / s.total) : 0;
   const status = active()
-    ? "Scan in progress"
+    ? "Scanning storefront"
     : s
-      ? "Latest scan · " + s.status
-      : "Ready for the first scan";
-  const hero =
-    '<section class="hero"><div><span class="eyebrow">' +
-    esc(state.shop === "demo" ? "Fieldwork · local test store" : state.shop) +
-    "</span><h2>" +
-    esc(status) +
-    "</h2><p>" +
-    (s
-      ? done + " of " + s.total + " page and device checks complete."
-      : "Run a scan to establish your storefront baseline.") +
-    '</p></div><svg class="pulse" viewBox="0 0 200 70" fill="none" aria-hidden="true"><path d="M0 45h38l10-12 10 13h18l12-36 13 56 14-31 10 10h65" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/></svg></section>';
+      ? {
+          complete: "Scan complete",
+          partial: "Scan partially complete",
+          failed: "Scan needs attention",
+        }[s.status] || s.status
+      : "Establish your baseline";
+  const hero = `<section class="hero"><div class="hero-copy"><span class="eyebrow">Scan coverage</span><h2>${esc(status)}</h2><p>${s ? done + " of " + s.total + " page and device checks completed successfully." : "Measure how your pages load on mobile and desktop."}</p>${s ? btn("View scan details", "scanner", "hero-link") : ""}</div><div class="coverage-ring" style="--coverage:${coverage}%"><div><strong>${s ? coverage + "%" : "—"}</strong><small>Coverage</small></div></div></section>`;
   const measured = state.tasks
     .filter((t) => t.device === device && Number.isFinite(t.metrics.lcp))
     .sort((a, b) => b.metrics.lcp - a.metrics.lcp)
@@ -260,6 +268,7 @@ function overview() {
       "Median network transfer",
     ) +
     "</div>" +
+    '<div class="overview-grid">' +
     chart +
     panel(
       "Priority findings",
@@ -273,6 +282,7 @@ function overview() {
       ),
       btn("View all " + count, "issues", "link"),
     ) +
+    "</div>" +
     panel(
       "Real-user Core Web Vitals",
       '<p class="muted">Field data requires eligible traffic. See Reports &amp; Analytics for available Chrome UX Report measurements.</p>',
@@ -309,7 +319,7 @@ function scanSchedule() {
           [24, "Daily"],
           [168, "Weekly"],
         ],
-        state.schedule.hours,
+        cadenceDraft ?? state.schedule.hours,
       ) +
       btn("Save schedule", "schedule") +
       "</div>" +
@@ -373,6 +383,22 @@ function scannerView() {
     )
   );
 }
+function filteredIssues() {
+  const needle = issueQuery.trim().toLowerCase();
+  const matches = state.findings.filter(
+    (f) =>
+      (group === "All categories" || f.group === group) &&
+      [f.title, f.resource, f.page, f.device, f.level].some((value) =>
+        value.toLowerCase().includes(needle),
+      ),
+  );
+  return (
+    '<p class="result-count" role="status">' +
+    matches.length +
+    " matching findings</p>" +
+    issueTable(matches)
+  );
+}
 function issues() {
   const groups = [
     "All categories",
@@ -380,18 +406,17 @@ function issues() {
   ];
   return panel(
     "Detected issues",
-    '<div class="filters">' +
+    '<div class="filters"><input type="search" id="issue-search" aria-label="Search findings" placeholder="Search findings or page URLs" value="' +
+      esc(issueQuery) +
+      '">' +
       select(
         "group",
         groups.map((g) => [g, g]),
         group,
       ) +
-      "</div>" +
-      issueTable(
-        state.findings.filter(
-          (f) => group === "All categories" || f.group === group,
-        ),
-      ),
+      '</div><div id="issue-results">' +
+      filteredIssues() +
+      "</div>",
   );
 }
 function optimize() {
@@ -476,7 +501,7 @@ function reports() {
   return (
     panel(
       "Compare lab scans",
-      runs.length
+      runs.length > 1
         ? '<div class="filters"><label>Baseline ' +
             select("baseline", runs, runs[1]?.[0] ?? runs[0][0]) +
             "</label><label>Comparison " +
@@ -489,7 +514,11 @@ function reports() {
                 "Choose two scans to compare matching pages and devices.",
               )) +
             "</div>"
-        : empty("Complete a scan to view measurements."),
+        : empty(
+            runs.length
+              ? "Complete a second scan to compare performance changes."
+              : "Complete two scans to compare performance changes.",
+          ) + btn("Open scanner", "scanner"),
     ) +
     panel(
       "Real-user measurements",
@@ -515,14 +544,16 @@ function render() {
         "</a>",
     )
     .join("");
+  if (i !== 5) reportHtml = "";
+  document.title = pages[i] + " · Speed App";
   $("#crumb").textContent = pages[i];
   $("#storelabel").textContent =
     state.shop === "demo" ? "Fieldwork · test store" : state.shop;
   const action =
-    i <= 1
+    i <= 1 && !(i === 1 && active())
       ? btn(
-          active() ? "Scan in progress" : "Run storefront scan",
-          "scan",
+          active() ? "View scan progress" : "Run storefront scan",
+          active() ? "scanner" : "scan",
           "primary",
         )
       : "";
@@ -544,11 +575,12 @@ async function run(action, id, el) {
   if (action === "schedule") {
     await api("schedule", { hours: Number($("#cadence").value) });
     await refresh();
+    cadenceDraft = null;
     toast("Scan schedule saved.");
     return;
   }
-  if (["issues", "reports", "images"].includes(action)) {
-    goto({ issues: 2, reports: 5, images: 4 }[action]);
+  if (["issues", "reports", "images", "scanner"].includes(action)) {
+    goto({ issues: 2, reports: 5, images: 4, scanner: 1 }[action]);
     return;
   }
   if (action === "scan") {
@@ -598,17 +630,24 @@ async function run(action, id, el) {
     );
     return;
   }
-  if (action === "image") {
-    activeAsset = id;
-    const a = state.assets.find((a) => a.id === id);
+  if (action === "image" || action === "adjust") {
+    if (action === "image") {
+      activeAsset = id;
+      settings = { width: 1200, quality: 80, format: "original" };
+    }
+    const a = state.assets.find((a) => a.id === activeAsset);
     modal(
       "<h2>" +
         esc(a.name) +
-        '</h2><div class="form"><label>Maximum width (px)<input type="number" id="width" min="1" max="16000" value="1200"></label><label>Quality (1–100)<input type="number" id="quality" min="1" max="100" value="80"></label><label>Format ' +
+        '</h2><div class="form"><label>Maximum width (px)<input type="number" id="width" min="1" max="16000" value="' +
+        esc(settings.width) +
+        '"></label><label>Quality (1–100)<input type="number" id="quality" min="1" max="100" value="' +
+        esc(settings.quality) +
+        '"></label><label>Format ' +
         select(
           "format",
           ["original", "webp", "avif", "png", "jpeg"].map((v) => [v, v]),
-          "original",
+          settings.format,
         ) +
         "</label>" +
         btn("Generate preview", "preview", "primary") +
@@ -617,12 +656,18 @@ async function run(action, id, el) {
     return;
   }
   if (action === "preview") {
-    preview = await api("preview", {
-      asset: activeAsset,
+    for (const field of [$("#width"), $("#quality")]) {
+      field.required = true;
+      if (!field.reportValidity()) return;
+    }
+    settings = {
       width: $("#width").value,
       quality: $("#quality").value,
       format: $("#format").value,
-    });
+    };
+    const result = await api("preview", { asset: activeAsset, ...settings });
+    if (!el.isConnected || !$("#modal").open) return;
+    preview = result;
     const r = preview;
     modal(
       '<h2>Review image change</h2><div class="comparison">' +
@@ -648,24 +693,32 @@ async function run(action, id, el) {
         (r.canApply
           ? btn("Approve & apply", "apply", "primary", r.id)
           : "<p>Download this format as a separate asset. In-place replacement preserves the original file format.</p>") +
-        ' <a href="/api/export-image?id=' +
+        btn("Adjust settings", "adjust") +
+        ' <a class="download" href="/api/export-image?id=' +
         r.id +
         '">Download optimized image</a>',
     );
     return;
   }
   if (action === "askrestore") {
+    const asset = state.history.find((c) => String(c.id) === id);
     modal(
-      "<h2>Restore original version?</h2><p>The current asset will be checked against the applied version before replacement.</p>" +
+      "<h2>Restore original version?</h2><p><strong>" +
+        esc(asset?.name) +
+        "</strong> will return to its backed-up version. If the asset has changed since optimization, restore will stop.</p>" +
         btn("Restore original", "restore", "primary", id),
     );
     return;
   }
   if (action === "compare") {
+    if ($("#baseline").value === $("#comparison").value)
+      throw Error("Choose two different scans to compare.");
+    const token = ++reportToken;
     const [a, b] = await Promise.all([
       api("report?id=" + $("#baseline").value),
       api("report?id=" + $("#comparison").value),
     ]);
+    if (!el.isConnected || token !== reportToken) return;
     const keys = new Map(
       a.map((r) => [r.url + "|" + r.device + "|" + r.profile, r.metrics]),
     );
@@ -749,6 +802,7 @@ async function run(action, id, el) {
   }
   if (action === "field") {
     const r = await api("field");
+    if (!el.isConnected) return;
     $("#field-result").innerHTML = r.message
       ? empty(r.message)
       : '<p class="notice">Origin: ' +
@@ -775,19 +829,48 @@ async function run(action, id, el) {
     ["apply", "restore", "auto", "retry", "sync", "reconcile"].includes(action)
   ) {
     await api(action, action === "auto" ? { asset: id } : { id: Number(id) });
-    $("#modal").close();
-    toast(
-      action === "auto"
-        ? "Validation passed. Change applied."
-        : "Workspace updated.",
-    );
+    if (el.isConnected && el.closest("dialog")) $("#modal").close();
     await refresh();
+    const record = state.history.find((change) => String(change.id) === id);
+    const messages = {
+      auto: "Validation passed. Change applied.",
+      apply:
+        record?.status === "applied"
+          ? "Image change applied. The original is saved in History & Backups."
+          : "Change submitted. Check its status in History & Backups.",
+      restore:
+        record?.status === "restored"
+          ? "Original version restored."
+          : "Restore submitted. Check its status in History & Backups.",
+      retry: "Failed checks queued for retry.",
+      sync: "Image library refreshed.",
+      reconcile: "Change statuses refreshed.",
+    };
+    toast(messages[action]);
   }
 }
 document.addEventListener("click", async (e) => {
   const el = e.target.closest("[data-act]");
   if (!el) return;
+  const label = el.textContent;
+  const pending = {
+    preview: "Generating preview…",
+    apply: "Applying change…",
+    restore: "Restoring…",
+    auto: "Validating…",
+    scan: "Queuing scan…",
+    sync: "Refreshing images…",
+    retry: "Queuing checks…",
+    reconcile: "Checking status…",
+    field: "Looking up data…",
+    compare: "Comparing…",
+    schedule: "Saving…",
+  };
   el.disabled = true;
+  if (pending[el.dataset.act]) {
+    el.textContent = pending[el.dataset.act];
+    el.setAttribute("aria-busy", "true");
+  }
   try {
     await run(el.dataset.act, el.dataset.id, el);
   } catch (err) {
@@ -796,37 +879,142 @@ document.addEventListener("click", async (e) => {
       if (!p) {
         p = document.createElement("p");
         p.className = "error";
+        p.setAttribute("role", "alert");
         $("#dialog-content").append(p);
       }
       p.textContent = err.message;
     } else toast(err.message);
   } finally {
     el.disabled = false;
+    el.textContent = label;
+    el.removeAttribute("aria-busy");
   }
 });
 document.addEventListener("change", (e) => {
+  if (e.target.id === "cadence") cadenceDraft = e.target.value;
   if (e.target.id === "device") {
     device = e.target.value;
     render();
   }
+  if (["comparison", "baseline"].includes(e.target.id)) {
+    ++reportToken;
+    reportHtml = "";
+    $("#comparison-result").textContent =
+      "Select Compare to update these results.";
+  }
   if (e.target.id === "group") {
     group = e.target.value;
-    render();
+    $("#issue-results").innerHTML = filteredIssues();
   }
 });
 $("#close").onclick = () => $("#modal").close();
-$("#menu").onclick = () => document.body.classList.toggle("open");
-window.addEventListener("hashchange", () => {
-  document.body.classList.remove("open");
-  render();
+function setMenu(open) {
+  document.body.classList.toggle("open", open);
+  $("#menu").setAttribute("aria-expanded", String(open));
+  $("#scrim").hidden = !open;
+  $("#main").inert = open;
+}
+matchMedia("(max-width:700px)").addEventListener("change", (e) => {
+  if (!e.matches) setMenu(false);
 });
+$("#menu").onclick = () => setMenu(!document.body.classList.contains("open"));
+$("#scrim").onclick = () => {
+  setMenu(false);
+  $("#menu").focus();
+};
+function jumpList(query) {
+  const matches = pages
+    .map((name, i) => ({ name, i }))
+    .filter(({ name }) =>
+      name.toLowerCase().includes(query.trim().toLowerCase()),
+    );
+  $("#jump-results").innerHTML =
+    matches
+      .map(
+        ({ name, i }) =>
+          '<button type="button" data-page="' +
+          i +
+          '">' +
+          icon(i) +
+          esc(name) +
+          "</button>",
+      )
+      .join("") || empty("No matching screens.");
+}
+function openJump() {
+  if (!state) return;
+  setMenu(false);
+  modal(
+    '<h2>Jump to a screen</h2><input id="jump-query" aria-label="Find a screen" placeholder="Find a screen…" autocomplete="off"><div id="jump-results"></div>',
+  );
+  jumpList("");
+  $("#jump-query").focus();
+}
+$("#jump").onclick = openJump;
+document.addEventListener("input", (e) => {
+  if (e.target.id === "jump-query") jumpList(e.target.value);
+  if (e.target.id === "issue-search") {
+    issueQuery = e.target.value;
+    $("#issue-results").innerHTML = filteredIssues();
+  }
+});
+document.addEventListener("click", (e) => {
+  const target = e.target.closest("[data-page]");
+  if (target) {
+    $("#modal").close();
+    goto(Number(target.dataset.page));
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (
+    (e.ctrlKey || e.metaKey) &&
+    e.key.toLowerCase() === "k" &&
+    !$("#modal").open
+  ) {
+    e.preventDefault();
+    openJump();
+  }
+  if (e.key === "Enter" && e.target.id === "jump-query")
+    $("#jump-results button")?.click();
+  if (e.key === "Escape" && document.body.classList.contains("open")) {
+    setMenu(false);
+    $("#menu").focus();
+  }
+});
+$("#nav").addEventListener("click", () => setMenu(false));
+window.addEventListener("hashchange", () => {
+  setMenu(false);
+  render();
+  $("#main").focus({ preventScroll: true });
+  window.scrollTo(0, 0);
+});
+$(".skip").onclick = (e) => {
+  e.preventDefault();
+  $("#main").focus();
+};
 refresh().catch((err) => {
+  $("#jump").disabled = true;
+  if (err.status !== 403) {
+    $("#main").innerHTML =
+      '<h1>Workspace unavailable</h1><p class="sub">' +
+      esc(err.message) +
+      '</p><button id="reload" class="primary">Try again</button>';
+    $("#reload").onclick = () => location.reload();
+    return;
+  }
+
   $("#main").innerHTML =
     '<h1>Connect your store</h1><p class="sub">' +
     esc(err.message) +
     '</p><form class="panel form" action="/install"><label>Shopify store domain<input required name="shop" placeholder="your-store.myshopify.com"></label><button class="primary">Connect Shopify</button></form>';
 });
 setInterval(() => {
-  if (state && active() && !$("#modal").open && [0, 1, 2].includes(page()))
+  if (
+    state &&
+    active() &&
+    !$("#modal").open &&
+    !document.activeElement?.matches("select,input,button:focus-visible") &&
+    [0, 1, 2].includes(page())
+  )
     refresh().catch((e) => toast(e.message));
 }, 2500);

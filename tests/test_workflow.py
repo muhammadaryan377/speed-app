@@ -128,6 +128,23 @@ class MerchantWorkflow(unittest.TestCase):
             ):
                 page.get_by_role("link", name=tab, exact=True).click()
                 page.get_by_role("heading", name=tab, exact=True).wait_for()
+            page.get_by_role("link",name="Performance Issues",exact=True).click()
+            search = page.get_by_role("searchbox",name="Search findings")
+            search.fill("nonexistent-performance-issue")
+            page.get_by_text("0 matching findings").wait_for()
+            search.fill("")
+            page.get_by_role("button",name="Inspect").first.click()
+            page.locator("dialog[open] code").first.wait_for()
+            page.keyboard.press("Escape")
+            page.get_by_role("link",name="Scanner",exact=True).click()
+            page.get_by_role("button",name="View",exact=True).first.click()
+            page.get_by_role("img",name="Captured storefront viewport").wait_for()
+            page.keyboard.press("Escape")
+            page.get_by_role("link",name="Reports & Analytics",exact=True).click()
+            page.get_by_text("Complete a second scan to compare performance changes.").wait_for()
+            page.get_by_role("button",name="Look up field data").click()
+            page.get_by_text("Field data is unavailable for the local test store.").wait_for()
+            page.get_by_role("link",name="Overview",exact=True).click()
             if os.getenv("SPEED_SCREENSHOT"):
                 page.set_viewport_size({"width": 1440, "height": 1000})
                 page.screenshot(path=os.environ["SPEED_SCREENSHOT"])
@@ -147,6 +164,41 @@ class MerchantWorkflow(unittest.TestCase):
             self.assertEqual(self.api("state")["history"][0]["status"], "restored")
             self.assertFalse(errors, errors)
             br.close()
+
+    def test_design_interactions(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            try:
+                page.goto(self.base)
+                page.get_by_role("heading", name="Overview", exact=True).wait_for()
+                page.locator("#menu").click()
+                self.assertEqual(page.locator("#menu").get_attribute("aria-expanded"), "true")
+                page.keyboard.press("Escape")
+                self.assertEqual(page.locator("#menu").get_attribute("aria-expanded"), "false")
+                page.keyboard.press("Control+k")
+                query = page.get_by_role("textbox", name="Find a screen")
+                query.fill("missing screen")
+                page.get_by_text("No matching screens.").wait_for()
+                query.fill("image")
+                query.press("Enter")
+                page.get_by_role("button", name="Optimize image").first.click()
+                page.locator("#width").fill("0")
+                page.get_by_role("button", name="Generate preview").click()
+                self.assertFalse(page.locator("#width").evaluate("input => input.validity.valid"))
+                page.locator("#width").fill("830")
+                page.locator("#quality").fill("74")
+                page.get_by_role("button", name="Generate preview").click()
+                page.get_by_role("button", name="Adjust settings").click()
+                self.assertEqual(page.locator("#width").input_value(), "830")
+                self.assertEqual(page.locator("#quality").input_value(), "74")
+                page.keyboard.press("Escape")
+                self.assertEqual(page.locator("dialog[open]").count(), 0)
+                self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                if os.getenv("SPEED_MOBILE_SCREENSHOT"):
+                    page.screenshot(path=os.environ["SPEED_MOBILE_SCREENSHOT"])
+            finally:
+                browser.close()
 
     def test_auto_validation_and_restore(self):
         for asset in ("theme.css", "catalog.js", "lazy.flag"):

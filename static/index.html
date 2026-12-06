@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <meta name="theme-color" content="#142b24" />
+    <meta name="theme-color" content="#f7f8fc" />
     <title>Speed App · Store performance</title>
     <link rel="stylesheet" href="/style.css" />
     <script src="/app.js" defer></script>
@@ -11,28 +11,43 @@
   <body>
     <a class="skip" href="#main">Skip navigation</a>
     <div id="shell">
-      <aside>
-        <div class="brand">
-          <span class="brand-mark">ϟ</span> speed<span class="wordlight"
-            >app</span
-          >
-        </div>
+      <aside id="sidebar">
+        <a class="brand" href="#overview" aria-label="Speed App overview"
+          ><span class="brand-mark" aria-hidden="true"
+            ><svg viewBox="0 0 40 40" fill="none">
+              <path
+                d="m8 25 10-14h7L15 25zm10 4 12-18h5L23 29z"
+                fill="currentColor"
+              /></svg></span
+          >Speed App</a
+        >
         <nav id="nav" aria-label="Workspace"></nav>
         <div class="aside-foot">
           <span class="status-dot"></span>
           <span id="storelabel">Store workspace</span>
         </div>
       </aside>
+      <button id="scrim" aria-label="Dismiss navigation" hidden></button>
       <div class="body">
         <header>
-          <button id="menu" aria-label="Toggle navigation">☰</button
-          ><span>Workspace</span><b>/</b><strong id="crumb">Overview</strong
-          ><span class="avatar">SA</span>
+          <button
+            id="menu"
+            aria-label="Open navigation"
+            aria-controls="sidebar"
+            aria-expanded="false"
+          >
+            ☰
+          </button>
+          <span>Workspace</span><b aria-hidden="true">/</b
+          ><strong id="crumb">Overview</strong>
+          <button id="jump" type="button">
+            <span aria-hidden="true">⌕</span> Jump to <kbd>Ctrl K</kbd>
+          </button>
         </header>
         <main id="main" tabindex="-1"><p>Opening your workspace…</p></main>
       </div>
     </div>
-    <dialog id="modal">
+    <dialog id="modal" aria-labelledby="dialog-title">
       <div id="dialog-content"></div>
       <button id="close">Close</button>
     </dialog>

@@ -4,6 +4,8 @@ A Shopify storefront performance workbench with a working local catalog and a st
 
 ![Overview with measurements from the local Fieldwork catalog](docs/overview.webp)
 
+[View the mobile image library](docs/mobile-images.webp). Use **Jump to** or **Ctrl/Cmd + K** to find any screen.
+
 ## Run on Windows, macOS, or Linux
 
 With Docker Desktop or Docker Engine and Compose installed, run:
